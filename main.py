@@ -5,6 +5,7 @@ from datetime import datetime
 import discord
 from discord import app_commands
 from discord.ext import tasks, commands
+import dateparser
 
 # --- Configuration & Database Setup ---
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -33,9 +34,9 @@ class ReminderBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        # Start background loop
+        # Start background loop to check for due reminders
         self.check_reminders.start()
-        # Sync slash commands globally
+        # Sync slash commands globally (across all servers)
         await self.tree.sync()
         print("Slash commands synced globally.")
 
@@ -59,7 +60,7 @@ class ReminderBot(commands.Bot):
                     except Exception as e:
                         print(f"Failed to send reminder {rem_id}: {e}")
                 
-                # Delete reminded item
+                # Delete reminded item from the database
                 cursor.execute("DELETE FROM reminders WHERE id = ?", (rem_id,))
             conn.commit()
 
@@ -75,19 +76,47 @@ async def on_ready():
 
 # --- Slash Commands ---
 
-@bot.tree.command(name="add", description="Add a new reminder.")
+@bot.tree.command(name="add", description="Add a new reminder using a date/time string.")
 @app_commands.describe(
     content="What do you want to be reminded of?",
-    minutes="In how many minutes?"
+    when="When? (e.g., 'tomorrow at 5pm', 'in 3 hours', '2026-12-25 10:00')",
+    timezone="Your timezone if not UTC (e.g., 'EST', 'Europe/Berlin', 'America/New_York')"
 )
-async def add_reminder(interaction: discord.Interaction, content: str, minutes: int):
-    if minutes <= 0:
-        await interaction.response.send_message("Please provide a positive number of minutes!", ephemeral=True)
+async def add_reminder(
+    interaction: discord.Interaction, 
+    content: str, 
+    when: str, 
+    timezone: str = "UTC"
+):
+    # Configurations for the date parsing tool
+    settings = {
+        'PREFER_DATES_FROM': 'future',
+        'TIMEZONE': timezone,
+        'RETURN_AS_TIMEZONE_AWARE': True
+    }
+
+    # Parse the natural language input string
+    parsed_date = dateparser.parse(when, settings=settings)
+
+    if not parsed_date:
+        await interaction.response.send_message(
+            "Sorry, I couldn't understand that date format. Try something like `tomorrow at 3pm`, `in 2 hours`, or `YYYY-MM-DD HH:MM`.",
+            ephemeral=True
+        )
         return
 
+    # Convert the timezone-aware datetime object safely to a Unix timestamp
+    target_timestamp = int(parsed_date.timestamp())
     now = int(datetime.utcnow().timestamp())
-    target_timestamp = now + (minutes * 60)
 
+    if target_timestamp <= now:
+        await interaction.response.send_message(
+            f"That time appears to be in the past, you dummy! (Interpreted as: <t:{target_timestamp}:F>)",
+            ephemeral=True
+        )
+        return
+
+    # Store tracking details inside SQLite
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
             "INSERT INTO reminders (user_id, channel_id, content, target_timestamp) VALUES (?, ?, ?, ?)",
@@ -95,9 +124,9 @@ async def add_reminder(interaction: discord.Interaction, content: str, minutes: 
         )
         conn.commit()
 
-    # Discord markdown <t:timestamp:R> creates the dynamic relative countdown (e.g., "in 5 minutes") (unix timestamp format, that's all there is to it)
+    # Discord markdown native tokens: :R gives relative countdown, :F gives explicit absolute time
     await interaction.response.send_message(
-        f"✅ Reminder added! I'll remind you about **'{content}'** <t:{target_timestamp}:R>."
+        f"Reminder added! I'll remind you about **'{content}'** <t:{target_timestamp}:R> (on <t:{target_timestamp}:F>)."
     )
 
 @bot.tree.command(name="list", description="List your active reminders in this channel.")
@@ -125,7 +154,7 @@ async def list_reminders(interaction: discord.Interaction):
 async def delete_reminder(interaction: discord.Interaction, reminder_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        # Ensure the user actually owns the reminder they are trying to delete (Access Management? Access control? ;)
+        # Verify ownership of the ID prior to deletion (we dont want to delete other people's reminders)
         cursor.execute(
             "SELECT id FROM reminders WHERE id = ? AND user_id = ?", 
             (reminder_id, interaction.user.id)
